@@ -96,8 +96,8 @@ function detectPitch(x, sr, fMin = 50, fMax = 800) {
     for (; l < maxLag && r[l] > 0; l++) if (r[l] > r[l - 1] && r[l] >= r[l + 1] && (best < 0 || r[l] > r[best])) best = l;
     if (best > 0) { peaks.push(best); top = Math.max(top, r[best]); }
   }
-  if (top < 0.8) return null;
-  const p = peaks.find(q => r[q] >= 0.9 * top);
+  if (top < 0.85) return null;
+  const p = peaks.find(q => r[q] >= 0.82 * top);   // lower = fewer octave-down errors
   let tau = (p + peak(r[p - 1], r[p], r[p + 1])) * D;
 
   for (let k = 1, span = D + 1; k === 1 || k * tau < x.length / 2; k *= 2, span = 3) {
@@ -112,6 +112,60 @@ function detectPitch(x, sr, fMin = 50, fMax = 800) {
   const f = sr / tau;
   return f >= fMin && f <= fMax ? { f, clarity: top, rms } : null;
 }
+
+/* Turns raw readings into a steady note.
+   - A note starts with a pluck (a jump in level), so steady hum never counts as one.
+   - It ends when it fades, so leftover ringing from other strings is ignored.
+   - While it rings, stray readings are dropped instead of followed. */
+const median = a => [...a].sort((x, y) => x - y)[a.length >> 1];
+class Tracker {
+  constructor(targets) { this.targets = targets; this.lock = null; this.floor = null; this.levels = []; this.clear(); }
+  clear() { this.cur = null; this.shown = null; this.heard = -1e9; this.on = false; this.recent = []; this.odd = []; }
+  // x: newest samples last. t: milliseconds.
+  push(x, sr, t) {
+    const dt = Math.min(100, t - (this.t ?? t)); this.t = t;
+    let e = 0; const n = Math.round(sr * .04);
+    for (let i = x.length - n; i < x.length; i++) e += x[i] * x[i];
+    const lv = Math.sqrt(e / n);
+    this.floor ??= Math.min(lv, .004);
+    this.levels = this.levels.filter(l => t - l[0] < 130); 
+    const before = this.levels.length ? Math.min(...this.levels.map(l => l[1])) : lv;
+    this.levels.push([t, lv]);
+
+    const gate = Math.max(this.floor * 2.5, .001);
+    if (lv > gate && lv > before * 1.8 && !(this.on && t - this.began < 130)) {
+      this.on = true; this.began = t; this.peak = lv; this.recent = []; this.odd = [];
+    }
+    if (!this.on) { this.floor += (lv - this.floor) * Math.min(1, dt / (lv < this.floor ? 60 : 600)); return; }
+    this.peak = Math.max(this.peak, lv);
+    if (lv < Math.max(this.floor * 2, this.peak * .03)) { this.on = false; return; }
+    const age = t - this.began;
+    if (age < 70) return;                                   // the pick attack has no clear pitch
+    const r = detectPitch(age < 260 ? x.subarray(x.length >> 1) : x, sr);   // short window first for speed, then long for steadiness
+    if (!r) return;
+    const c = 1200 * Math.log2(r.f);
+    this.recent = this.recent.filter(q => t - q[0] < 200);
+    if (this.recent.length && Math.abs(c - median(this.recent.map(q => q[1]))) > 50 || !this.recent.length && this.last && this.last[0] > this.began && Math.abs(c - this.last[1]) > 50) {
+      this.odd = this.odd.filter(q => Math.abs(q[1] - c) < 40); this.odd.push([t, c]);
+      // follow a different pitch only if it is loud and lasts; early on, be quicker to correct a bad start
+      if (t - this.odd[0][0] < (age < 300 ? 90 : 400) || lv < this.peak * .15) return;
+      this.recent = this.odd;
+    }
+    this.odd = []; if (this.recent.at(-1)?.[0] !== t) this.recent.push([t, c]);
+    this.last = [t, c];
+    if (this.recent.length < 3) return;
+    const pitch = median(this.recent.map(q => q[1])); this.last[1] = pitch;
+    const off = i => pitch - 1200 * Math.log2(this.targets[i]);
+    let s = this.lock;
+    if (s === null) {
+      s = this.targets.reduce((b, _, i) => Math.abs(off(i)) < Math.abs(off(b)) ? i : b, 0);
+      if (this.cur !== null && Math.abs(off(this.cur)) < Math.abs(off(s)) + 30) s = this.cur;
+    }
+    const d = off(s), gap = this.shown === null || s !== this.cur ? 99 : Math.abs(d - this.shown);
+    this.shown = gap > 25 ? d : this.shown + (d - this.shown) * (1 - Math.exp(-dt / (gap > 6 ? 50 : 140)));
+    this.cur = s; this.heard = t;
+  }
+}
 </script>
 <script>
 {
@@ -125,7 +179,8 @@ const TUNINGS = {
 let saved = {}; try { saved = JSON.parse(localStorage.tuner || '{}'); } catch {}
 let tuning = TUNINGS[saved.tuning] ? saved.tuning : 'Standard';
 let a4 = saved.a4 >= 415 && saved.a4 <= 466 ? saved.a4 : 440;
-let lock = null, cur = null, done = new Set(), recent = [], shown = null, ok = false, okSince = 0, lastHeard = -1e9, trace = [];
+let lock = null, cur = null, done = new Set(), shown = null, ok = false, okSince = 0, lastHeard = -1e9, trace = [];
+const tracker = new Tracker([]);
 const save = () => { try { localStorage.tuner = JSON.stringify({ tuning, a4 }); } catch {} };
 const hz = m => a4 * 2 ** ((m - 69) / 12), name = m => NAMES[m % 12], oct = m => Math.floor(m / 12) - 1;
 const IN = 3, OUT = 5;      // cents: become "in tune" inside 3, leave it outside 5
@@ -140,7 +195,7 @@ function strings() {
   $('modeText').textContent = lock === null ? 'Finds the string for you. Tap one to lock it.' : `Locked to string ${6 - lock}`;
   $('auto').hidden = lock === null;
 }
-function clear() { cur = null; recent = []; shown = null; ok = false; okSince = 0; trace = []; lastHeard = -1e9; }
+function clear() { tracker.targets = TUNINGS[tuning].map(hz); tracker.lock = lock; tracker.clear(); cur = null; shown = null; ok = false; okSince = 0; trace = []; lastHeard = -1e9; }
 function reset() { done.clear(); lock = null; clear(); $('a4').textContent = `A ${a4} Hz`; save(); strings(); paint(); }
 $('tuning').onchange = e => { tuning = e.target.value; reset(); };
 $('up').onclick = () => { a4 = Math.min(466, a4 + 1); reset(); };
@@ -150,31 +205,16 @@ $('strings').onclick = e => { const b = e.target.closest('button'); if (!b) retu
   const i = +b.dataset.i; lock = lock === i ? null : i; clear(); strings(); paint(); $('strings').children[i].focus(); };
 
 // ---------- readings ----------
-function hear(f, t) {
-  const p = 1200 * Math.log2(f);
-  // a new pluck: drop old readings once two in a row disagree with them
-  if (recent.length > 1) {
-    const jump = q => Math.abs(q - med(recent)) > 60;
-    if (jump(p)) { if (hear.odd !== undefined && Math.abs(hear.odd - p) < 40) { recent = [hear.odd]; shown = null; hear.odd = undefined; } else { hear.odd = p; return; } }
-    else hear.odd = undefined;
-  }
-  recent.push(p); if (recent.length > 7) recent.shift();
-  if (recent.length < 3) return;
-  const pitch = med(recent), T = TUNINGS[tuning], off = i => pitch - 1200 * Math.log2(hz(T[i]));
-  let s = lock;
-  if (s === null) {
-    s = T.reduce((b, _, i) => Math.abs(off(i)) < Math.abs(off(b)) ? i : b, 0);
-    if (cur !== null && Math.abs(off(cur)) < Math.abs(off(s)) + 30) s = cur;   // don't flicker between strings
-  }
-  if (s !== cur) { cur = s; shown = null; ok = false; okSince = 0; trace = []; strings(); }
-  const c = off(s);
-  shown = shown === null || Math.abs(c - shown) > 15 ? c : shown + (c - shown) * .35;
+function hear(t) {
+  tracker.push(buf, ctx.sampleRate, t);
+  if (tracker.heard !== t) return;
+  if (tracker.cur !== cur) { cur = tracker.cur; ok = false; okSince = 0; trace = []; strings(); }
+  shown = tracker.shown;
   ok = Math.abs(shown) < (ok ? OUT : IN);
-  okSince = ok ? okSince || t : 0;
-  if (ok && t - okSince > 500 && !done.has(s)) { done.add(s); strings(); navigator.vibrate?.(40); }
+  okSince = ok ? (t - lastHeard < 250 && okSince) || t : 0;
+  if (ok && t - okSince > 500 && !done.has(cur)) { done.add(cur); strings(); navigator.vibrate?.(40); }
   lastHeard = t; trace.push([t, shown]);
 }
-const med = a => [...a].sort((x, y) => x - y)[a.length >> 1];
 
 // ---------- screen ----------
 const text = (el, s) => { if (el.textContent !== s) el.textContent = s; };
@@ -187,7 +227,7 @@ function paint(t = performance.now()) {
   st.className = keep ? (ok ? 'ok' : shown < 0 ? 'flat' : 'sharp') + (live ? '' : ' stale') : '';
   if (keep) {
     const a = Math.abs(shown);
-    text($('num'), `${(hz(m) * 2 ** (shown / 1200)).toFixed(1)} Hz, target ${hz(m).toFixed(1)}, ${a < .05 ? "" : shown < 0 ? '−' : '+'}${a < 10 ? a.toFixed(1) : Math.round(a)} cents`);
+    text($('num'), `${(hz(m) * 2 ** (Math.round(shown) / 1200)).toFixed(1)} Hz, target ${hz(m).toFixed(1)}, ${a < .5 ? "" : shown < 0 ? '−' : '+'}${Math.round(a)} cents`);
     text($('say'), ok ? 'In tune' : (shown < 0 ? '↑ Tune up' : '↓ Tune down') + (a > 60 ? ', a lot' : a < 12 ? ', a touch' : ''));
   } else { text($('num'), m === null ? '' : `Target ${hz(m).toFixed(1)} Hz`); text($('say'), listening ? 'Pluck a string' : ''); }
   draw(t, keep, live);
@@ -230,7 +270,7 @@ async function start() {
     stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
     await ctx.resume();
     const src = ctx.createMediaStreamSource(stream), f = (type, frequency) => new BiquadFilterNode(ctx, { type, frequency, Q: .707 });
-    an = new AnalyserNode(ctx, { fftSize: ctx.sampleRate > 60000 ? 8192 : 4096 });
+    an = new AnalyserNode(ctx, { fftSize: ctx.sampleRate > 60000 ? 16384 : 8192 });
     src.connect(f('highpass', 45)).connect(f('lowpass', 1200)).connect(f('lowpass', 1200)).connect(an);
     buf = new Float32Array(an.fftSize);
     stream.getAudioTracks()[0].onended = () => stop('The microphone was disconnected.');
@@ -243,13 +283,13 @@ async function start() {
 }
 function stop(msg) { listening = false; stream?.getTracks().forEach(t => t.stop()); ctx?.close(); ctx = stream = null; clear();
   $('why').textContent = msg; $('go').textContent = 'Try again'; $('gate').hidden = false; }
-let lastAudio = -1;
+let lastAudio = -1, lastRun = 0;
 function tick(t) {
   if (!listening) return;
-  if (ctx.currentTime !== lastAudio) {
+  if (ctx.currentTime !== lastAudio && t - lastRun > 14) {
+    lastRun = t;
     lastAudio = ctx.currentTime; an.getFloatTimeDomainData(buf);
-    const r = detectPitch(buf, ctx.sampleRate);
-    if (r) hear(r.f, t); else if (t - lastHeard > 250) recent = [];
+    hear(t);
   }
   paint(t); requestAnimationFrame(tick);
 }
